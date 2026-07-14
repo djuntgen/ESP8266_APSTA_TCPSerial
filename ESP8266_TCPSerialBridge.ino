@@ -34,6 +34,31 @@ int tcpPort = 0;
 int tcpServerPort = 8000;
 WiFiServer ecmServer(5555);
 
+// Persistent inbound bridge connection. Held across loop() iterations so the
+// bridge is non-blocking and the web server keeps getting serviced.
+WiFiClient ecmClient;
+unsigned long ecmLastActivity = 0;
+
+// WiFi supervision state. WiFi.begin() alone never recovers from a mid-run
+// drop, so loop() polls the link and drives reconnects / a reboot backstop.
+bool staConfigured = false;
+unsigned long lastWifiCheck = 0;
+unsigned long wifiDownSince = 0;
+unsigned long lastConnectAttempt = 0;
+
+// Tunables (milliseconds)
+const unsigned long WIFI_CHECK_INTERVAL = 5000;      // how often to poll the link
+const unsigned long WIFI_REBOOT_AFTER = 180000;      // reboot if STA down this long (3 min)
+const unsigned long ECM_IDLE_TIMEOUT = 120000;       // drop a silent/half-open inbound client (2 min)
+const unsigned long OUTBOUND_RETRY_INTERVAL = 15000; // backoff between outbound connect attempts
+
+// Forward declarations (explicit so ordering never depends on Arduino's
+// auto-prototype generation, which can stumble on Stream& parameters).
+void superviseWifi();
+bool serviceInboundBridge();
+void serviceOutboundBridge(bool inboundActive);
+size_t pumpBytes(Stream &src, Stream &dst);
+
 void setup() {
   // Start EEPROM
   EEPROM.begin(eepromSize);
@@ -71,94 +96,168 @@ void setup() {
   EEPROM.get(tcpPortAddress, tcpPort);
   EEPROM.get(tcpServerPortAddress, tcpServerPort);
 
-  // Connect to saved network
-  if (strcmp(ssid, "") != 0 && strcmp(password, "") != 0) {
-    WiFi.mode(WIFI_STA);
+  // Run AP + STA together: the config AP ("BrultechAP") stays reachable for
+  // recovery while the STA link is (re)established and supervised in loop().
+  staConfigured = (strcmp(ssid, "") != 0 && strcmp(password, "") != 0);
+
+  WiFi.persistent(false);        // don't wear the flash rewriting creds every boot
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(apName, apPassword);
+
+  if (staConfigured) {
+    WiFi.setAutoReconnect(true);
     WiFi.begin(ssid, password);
 
+    // Brief, bounded wait so first-boot connects fast; loop() handles the rest.
     int x = 0;
-
-    while (WiFi.status() != WL_CONNECTED) {
+    while (WiFi.status() != WL_CONNECTED && x < 20) {
       delay(1000);
-
-      if (x > 20) {
-        break;
-      }
-
       x++;
     }
   }
 
-  // If not connected, start in Access Point mode
-  if (WiFi.status() != WL_CONNECTED) {
-    // Start WiFi in Access Point mode
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(apName, apPassword);
-
-    // Start web server
-    server.on("/", handleRoot);
-    server.on("/config", handleConfig);
-  } else {
-    server.on("/", handleStationMode);
-    server.on("/config", handleConfig);
-    server.on("/serial-to-tcp", handleSerialToTcp);
-    server.on("/serial-to-tcp-server", handleSerialToTcpServer);
-  }
+  // Bind every route unconditionally so the UI follows the link at runtime
+  // instead of being frozen to whatever the WiFi state was at boot. Handlers
+  // decide what to render based on the live connection status.
+  server.on("/", handleRoot);
+  server.on("/config", handleConfig);
+  server.on("/serial-to-tcp", handleSerialToTcp);
+  server.on("/serial-to-tcp-server", handleSerialToTcpServer);
 
   server.begin();
   ecmServer.stop();
   ecmServer.begin(tcpServerPort);
 }
 
+// Poll the STA link and drive recovery. WiFi.setAutoReconnect() handles most
+// drops; this adds a nudge plus a reboot backstop for the hard wedge where the
+// module stops trying entirely (the field-observed failure mode).
+void superviseWifi() {
+  if (!staConfigured) {
+    return;
+  }
+
+  unsigned long now = millis();
+  if (now - lastWifiCheck < WIFI_CHECK_INTERVAL) {
+    return;
+  }
+  lastWifiCheck = now;
+
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiDownSince = 0;
+    return;
+  }
+
+  if (wifiDownSince == 0) {
+    wifiDownSince = now;
+  }
+
+  // Backstop: if the link has been down too long, reboot to re-run setup() --
+  // but never while someone is connected to the config AP (they may be mid-fix,
+  // and a reboot would drop their session).
+  if (now - wifiDownSince >= WIFI_REBOOT_AFTER && WiFi.softAPgetStationNum() == 0) {
+    ESP.restart();
+    return;
+  }
+
+  WiFi.reconnect();
+}
+
 void loop() {
   server.handleClient();
+  superviseWifi();
 
-  WiFiClient ecmClient = ecmServer.available();
+  // Inbound bridge has precedence over the shared serial line, mirroring the
+  // original behaviour where a connected inbound client monopolised serial.
+  bool inboundActive = serviceInboundBridge();
+  serviceOutboundBridge(inboundActive);
 
-  if (ecmClient) {
-    ecmClient.setTimeout(100);
-    while (ecmClient.connected()) {
-      if (ecmClient.available()) {
-        dataLength = ecmClient.readBytes(buffer, sizeof(buffer));  // Read all available data from WiFi and store it in the buffer
+  delay(5);
+}
 
-        Serial.write(buffer, dataLength);  // Send the entire buffer to the ECM-1240
+// Move all currently-available bytes from src to dst without blocking. Reading
+// only up to available() means readBytes() returns immediately instead of
+// stalling for the serial timeout.
+size_t pumpBytes(Stream &src, Stream &dst) {
+  size_t n = src.available();
+  if (n == 0) {
+    return 0;
+  }
+  if (n > sizeof(buffer)) {
+    n = sizeof(buffer);
+  }
+  size_t got = src.readBytes(buffer, n);
+  if (got) {
+    dst.write(buffer, got);
+  }
+  return got;
+}
+
+// Serve the inbound TCP server (consumers connecting in). Returns true while a
+// connected client is held. The connection is kept across loop() iterations so
+// the pump is non-blocking; an idle timeout kills half-open peers that would
+// otherwise keep connected() true forever and wedge the firmware.
+bool serviceInboundBridge() {
+  if (!ecmClient || !ecmClient.connected()) {
+    WiFiClient incoming = ecmServer.available();
+    if (incoming) {
+      if (ecmClient) {
+        ecmClient.stop();
       }
-
-      if (Serial.available()) {
-        dataLength = Serial.readBytes(buffer, sizeof(buffer));  // Read all available data from serial and store it in the buffer
-
-        ecmClient.write(buffer, dataLength);  // Send the entire buffer to the server
-      }
+      ecmClient = incoming;
+      ecmClient.setTimeout(100);
+      ecmLastActivity = millis();
     }
+  }
 
-    ecmClient.stop();
+  if (ecmClient && ecmClient.connected()) {
+    size_t moved = pumpBytes(ecmClient, Serial);
+    moved += pumpBytes(Serial, ecmClient);
+    if (moved) {
+      ecmLastActivity = millis();
+    } else if (millis() - ecmLastActivity >= ECM_IDLE_TIMEOUT) {
+      ecmClient.stop();
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+// Serve the outbound TCP client (connect out to a collector). Skipped while the
+// inbound bridge holds the serial line. Outbound connects are attempted on a
+// backoff instead of every loop pass so a down collector can't starve serial.
+void serviceOutboundBridge(bool inboundActive) {
+  if (inboundActive) {
+    return;
   }
 
   if (client.connected()) {
-
-    // Handle the data passthru
-    if (Serial.available()) {
-      dataLength = Serial.readBytes(buffer, sizeof(buffer));  // Read all available data from serial and store it in the buffer
-
-      client.write(buffer, dataLength);  // Send the entire buffer to the server
-    }
-
-    if (client.available()) {
-      dataLength = client.readBytes(buffer, sizeof(buffer));  // Read all available data from WiFi and store it in the buffer
-
-      Serial.write(buffer, dataLength);  // Send the entire buffer to the ECM-1240
-    }
-  } else {
-    if (!client.connected() && isValidIP(tcpIp) && tcpPort > 1024 && tcpPort < 65536) {
-      client.connect(tcpIp.c_str(), tcpPort);
-      client.setTimeout(100);
-    }
+    pumpBytes(Serial, client);
+    pumpBytes(client, Serial);
+    return;
   }
 
-  delay(50);
+  if (isValidIP(tcpIp) && tcpPort > 1024 && tcpPort < 65536) {
+    unsigned long now = millis();
+    if (now - lastConnectAttempt >= OUTBOUND_RETRY_INTERVAL) {
+      lastConnectAttempt = now;
+      client.setTimeout(100);
+      client.connect(tcpIp.c_str(), tcpPort);
+    }
+  }
 }
 
 void handleRoot() {
+  // When the STA link is up, show the station page (with the serial-to-TCP
+  // controls); otherwise show the network-selection config page. Routes are
+  // bound once, so this decision now tracks the live link instead of boot state.
+  if (WiFi.status() == WL_CONNECTED) {
+    handleStationMode();
+    return;
+  }
+
   // Root webpage
   String html = "<html><body>";
   html += "<h2>ESP8266 Configuration</h2>";
@@ -189,6 +288,13 @@ void handleConfig() {
   }
 
   String passwordValue = server.arg("password");
+
+  // Reject empty submits so a blank form can't wipe stored credentials and
+  // strand the module in AP mode.
+  if (ssidValue == "") {
+    server.send(200, "text/html", "<html><body><h2>SSID cannot be empty.</h2></body></html>");
+    return;
+  }
 
   ssidValue.toCharArray(ssid, 32);
   passwordValue.toCharArray(password, 32);
